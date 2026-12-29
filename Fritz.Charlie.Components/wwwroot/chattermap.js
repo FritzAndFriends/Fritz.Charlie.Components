@@ -13,7 +13,10 @@ class ChatterMapManager {
         this.tourActive = false;
         this.tourStops = [];
         this.currentTourIndex = 0;
-        this.tourTimer = null;
+        this.tourRun = 0; // Goes up with each start and stop, so an older tour that is still waiting gives up
+        this.tourFlying = false;
+        this.tourLayer = null;
+        this.normalMaxZoom = null; // Set while a tour has changed the zoom limits
         this.elementId = null;
         this.dotNetObjectRef = null; // Reference to C# component for callbacks
         this.viewportUpdateThrottle = null;
@@ -77,7 +80,7 @@ class ChatterMapManager {
                 console.log(`Map zoom ended at level ${this.map.getZoom()}`);
 
                 // If user manually zooms out during tour, stop the tour
-                if (this.tourActive && this.map.getZoom() <= 2) {
+                if (this.tourActive && !this.tourFlying && this.map.getZoom() <= 2) {
                     console.log('User zoomed out during tour - stopping tour');
                     this.stopTour();
                 }
@@ -118,7 +121,7 @@ class ChatterMapManager {
 
     // Zoom to a specific location with smooth animation (respecting max zoom)
     zoomToLocation(lat, lng, zoom = 5) {
-        if (!this.map) return;
+        if (!this.map || this.tourActive) return; // Nothing else moves the map during a tour
 
         const currentMaxZoom = this.map.getMaxZoom();
         const targetZoom = Math.min(zoom, currentMaxZoom); // Respect configurable max zoom
@@ -243,9 +246,7 @@ class ChatterMapManager {
 
         // Adjust thresholds based on actual max zoom level
         switch (true) {
-            case zoom <= 2: return 50;   // World view - very few markers
-            case zoom <= 3: return 150;  // Continental view
-            case zoom <= 4: return 300;  // Regional view
+            case zoom <= 4: return 500;  // Everyone that can be loaded. Clusters keep the far views light.
             case zoom <= Math.min(5, maxZoom - 1): return 600;  // City view
             default: return 1000;        // Detailed view - more markers
         }
@@ -902,176 +903,194 @@ top: 50%;
         }
     }
 
-    // Start tour with enhanced navigation
-    startTour(tourStops) {
-        if (!this.map || !tourStops || tourStops.length === 0) {
+    // Fly a planned tour: { maxZoom, end: { lat, lng, zoom }, stops: [{ south, west, north, east, fly, look, title, detail, pins }], finale: { title, detail } }
+    async startTour(plan) {
+        if (!this.map || !plan?.stops?.length) {
             console.error('Cannot start tour: invalid parameters');
+            this.notifyTourStatusChanged();
             return;
         }
 
-        console.log(`Starting tour with ${tourStops.length} stops`);
+        const run = ++this.tourRun;
+        const over = () => run !== this.tourRun || !this.map;
+        this.clearTour(true);
         this.tourActive = true;
-        this.tourStops = tourStops;
+        this.tourStops = plan.stops;
+        this.tourEnd = plan.end;
         this.currentTourIndex = 0;
 
-        // Notify C# component that tour has started
-        this.notifyTourStatusChanged();
+        // The usual pins are hidden, and each stop puts its own on the map. Stops are framed exactly, between the whole zoom levels.
+        this.normalMaxZoom ??= this.map.getMaxZoom();
+        this.map.setMaxZoom(plan.maxZoom);
+        this.map.options.zoomSnap = 0;
+        this.tourLayer = L.layerGroup().addTo(this.map);
+        this.addTourStyles();
+        const element = document.getElementById(this.elementId);
+        element.classList.add('touring');
+        const label = document.createElement('div');
+        label.className = 'tour-label';
+        element.appendChild(label);
 
-        // Create bottom overlay for region descriptions
-        this.createRegionOverlay();
+        try {
+            const icons = await this.getTourIcons(plan.stops);
+            let last = null;
+            for (const stop of plan.stops) {
+                if (over()) return;
+                this.currentTourIndex++;
+                this.notifyTourStatusChanged();
+                label.classList.remove('shown');
+                this.tourLayer.eachLayer(layer => layer.unbindTooltip());
 
-        // Start the tour immediately with the first location
-        this.continueTour();
-    }
+                const bounds = L.latLngBounds([stop.south, stop.west], [stop.north, stop.east]);
+                const size = this.map.getSize();
+                this.tourFlying = true;
+                this.map.flyToBounds(bounds, {
+                    paddingTopLeft: [size.x * .11, size.y * .16],
+                    paddingBottomRight: [size.x * .11, size.y * .24],
+                    maxZoom: plan.maxZoom,
+                    duration: stop.fly,
+                    easeLinearity: .25
+                });
+                const here = bounds.getCenter();
+                if (last) L.polyline([last, here], { className: 'tour-trail', interactive: false }).addTo(this.tourLayer);
+                last = here;
+                await this.sleep(stop.fly * 1000);
+                if (over()) return;
+                this.tourFlying = false;
 
-    // Create bottom overlay for region descriptions
-    createRegionOverlay() {
-        // Remove existing overlay if present
-        this.removeRegionOverlay();
-
-        // Create overlay container
-        const overlay = document.createElement('div');
-        overlay.id = `${this.elementId}-region-overlay`;
-        overlay.className = 'region-overlay';
-        overlay.style.cssText = `
-            position: absolute;
-            bottom: 20px;
-            left: 20px;
-            right: 20px;
-            background: linear-gradient(135deg, rgba(0, 123, 255, 0.95) 0%, rgba(102, 16, 242, 0.95) 100%);
-            color: white;
-            padding: 15px 20px;
-            border-radius: 12px;
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
-            backdrop-filter: blur(10px);
-            border: 2px solid rgba(255, 255, 255, 0.2);
-            font-family: 'Segoe UI', sans-serif;
-            text-align: center;
-            font-weight: 600;
-            font-size: 16px;
-            z-index: 1000;
-            opacity: 0;
-            transform: translateY(20px);
-            transition: all 0.3s ease;
-            pointer-events: none;
-        `;
-
-        // Add to map container
-        const mapElement = document.getElementById(this.elementId);
-        mapElement.style.position = 'relative';
-        mapElement.appendChild(overlay);
-
-        // Animate in
-        setTimeout(() => {
-            overlay.style.opacity = '1';
-            overlay.style.transform = 'translateY(0)';
-        }, 100);
-    }
-
-    // Update region overlay content
-    updateRegionOverlay(description, locationCount) {
-        const overlay = document.getElementById(`${this.elementId}-region-overlay`);
-        if (overlay) {
-            overlay.innerHTML = `
-                <div style="display: flex; align-items: center; justify-content: center; gap: 10px;">
-                    <span style="font-size: 24px;">🎯</span>
-                    <div style="text-align: left;">
-                        <div style="font-size: 18px; font-weight: 700; margin-bottom: 2px;">${description}</div>
-                        <div style="font-size: 14px; opacity: 0.9;">${locationCount} viewer(s) in this region</div>
-                    </div>
-                </div>
-            `;
-        }
-    }
-
-    // Remove region overlay
-    removeRegionOverlay() {
-        const overlay = document.getElementById(`${this.elementId}-region-overlay`);
-        if (overlay) {
-            overlay.style.opacity = '0';
-            overlay.style.transform = 'translateY(20px)';
-            setTimeout(() => {
-                overlay.remove();
-            }, 300);
-        }
-    }
-
-    // Continue tour to next location
-    continueTour() {
-        if (!this.tourActive || this.currentTourIndex >= this.tourStops.length) {
-            console.log('Tour completed - reached end of stops');
-            this.stopTour();
-            return;
-        }
-
-        // Safety check - if user has manually zoomed out, stop the tour
-        if (this.map && this.map.getZoom() <= 2 && this.currentTourIndex > 0) {
-            console.log('Tour stopped due to zoom level');
-            this.stopTour();
-            return;
-        }
-
-        const stop = this.tourStops[this.currentTourIndex];
-        console.log(`Tour stop ${this.currentTourIndex + 1}/${this.tourStops.length}: ${stop.description}`);
-
-        // Update region overlay with current stop info
-        this.updateRegionOverlay(stop.description, stop.locationCount || stop.locations?.length || 0);
-
-        // Fly to the tour stop with appropriate zoom (respecting max zoom)
-        const targetZoom = Math.min(stop.zoom || 4, this.getMaxZoom());
-        this.map.flyTo([stop.lat, stop.lng], targetZoom, {
-            animate: true,
-            duration: 2.5,
-            easeLinearity: 0.25
-        });
-
-        this.currentTourIndex++;
-
-        // Notify C# component of tour progress
-        this.notifyTourStatusChanged();
-
-        // Schedule next tour stop with safety check
-        this.tourTimer = setTimeout(() => {
-            if (this.tourActive) { // Double-check tour is still active
-                this.continueTour();
+                this.showTourLabel(label, stop);
+                this.popPins(stop.pins, icons, over);
+                await this.sleep(stop.look * 1000);
             }
-        }, 5000);
+            if (over()) return;
+
+            // Everyone at once, seen from far away
+            this.tourLayer.eachLayer(layer => layer.unbindTooltip());
+            label.classList.remove('shown');
+            this.tourFlying = true;
+            this.flyToTourEnd();
+            await this.sleep(3000);
+            if (over()) return;
+            this.showTourLabel(label, plan.finale);
+            await this.sleep(6000);
+            if (over()) return;
+            this.tourRun++;
+            this.clearTour();
+        } catch (error) {
+            console.error('The tour ended early:', error);
+            if (over()) return;
+            this.tourRun++;
+            this.clearTour();
+        }
+        this.tourActive = false;
+        this.notifyTourStatusChanged();
     }
 
-    // Stop tour and return to world view
-    stopTour() {
-        if (!this.tourActive) {
-            console.log('Tour already stopped');
-            return; // Already stopped
+    // Stop the tour and return to the view of the world: in a flight, or at once with jump, for a map that is out of sight
+    stopTour(jump = false) {
+        if (jump && this.normalMaxZoom !== null) {
+            this.tourRun++;
+            this.tourActive = false;
+            this.map.stop();
+            this.map.setView([this.tourEnd.lat, this.tourEnd.lng], this.tourEnd.zoom, { animate: false });
+            this.clearTour();
+            this.notifyTourStatusChanged();
+            return;
         }
+        if (!this.tourActive) return;
 
-        console.log('Stopping tour and resetting state');
+        const run = ++this.tourRun;
         this.tourActive = false;
-        this.currentTourIndex = 0;
-        this.tourStops = []; // Clear tour stops to ensure clean state
+        this.flyToTourEnd();
+        document.querySelector(`#${this.elementId} .tour-label`)?.classList.remove('shown');
 
-        if (this.tourTimer) {
-            clearTimeout(this.tourTimer);
-            this.tourTimer = null;
-        }
-
-        // Remove region overlay
-        this.removeRegionOverlay();
-
-        // Return to world view centered over the Atlantic Ocean with smooth animation
-        // Only if not already at world view
-        if (this.map && this.map.getZoom() > 2) {
-            this.map.flyTo([15, -30], 2, {
-                animate: true,
-                duration: 3.0,
-                easeLinearity: 0.25
-            });
-        }
-
-        console.log('Tour stopped - state should now show inactive');
-
-        // Notify C# component that tour has ended
+        // The zoom limits go back once the map has landed, or Leaflet would jump there
+        setTimeout(() => {
+            if (run === this.tourRun && this.map) this.clearTour();
+        }, 3100);
         this.notifyTourStatusChanged();
+    }
+
+    flyToTourEnd() {
+        this.map.flyTo([this.tourEnd.lat, this.tourEnd.lng], this.tourEnd.zoom, { duration: 3, easeLinearity: .25 });
+    }
+
+    // Take everything the tour put on the map away again. The zoom limits stay when another tour follows, or the map would jump.
+    clearTour(keepLimits = false) {
+        this.tourFlying = false;
+        this.tourLayer?.remove();
+        this.tourLayer = null;
+        const element = document.getElementById(this.elementId);
+        element?.classList.remove('touring');
+        element?.querySelectorAll('.tour-label').forEach(label => label.remove());
+        if (keepLimits || this.normalMaxZoom === null) return;
+        this.map.options.zoomSnap = 1;
+        this.map.setMaxZoom(this.normalMaxZoom);
+        this.normalMaxZoom = null;
+    }
+
+    // One picture address for each kind of viewer on the tour
+    async getTourIcons(stops) {
+        const icons = new Map();
+        for (const { userType, service } of stops.flatMap(stop => stop.pins)) {
+            const key = `${userType}/${service}`;
+            if (!icons.has(key)) icons.set(key, await this.getIconUrl(userType, service));
+        }
+        return icons;
+    }
+
+    // Drop the pins of a stop onto the map one after the other, and name the first few places
+    popPins(pins, icons, over) {
+        const step = Math.min(110, 1500 / pins.length);
+        const named = [];
+        pins.forEach((pin, i) => setTimeout(() => {
+            if (over()) return;
+            const url = icons.get(`${pin.userType}/${pin.service}`);
+            const icon = pin.count > 1 ? this.createMarkerIcon(url, pin.count, pin.userType) : L.divIcon({
+                html: `<div style="width: 24px; height: 24px;"><img src="${url}" alt="" style="width: 24px; height: 24px;" /></div>`,
+                iconSize: [24, 24],
+                className: 'tour-viewer' // Without a class of its own, Leaflet draws a white box
+            });
+            icon.options.className += ' tour-pin';
+            const marker = L.marker([pin.lat, pin.lng], { icon, interactive: false }).addTo(this.tourLayer);
+
+            // Names that would cover each other are left off
+            const at = this.map.latLngToContainerPoint([pin.lat, pin.lng]);
+            if (named.length === 4 || named.some(n => Math.abs(n.x - at.x) < 170 && Math.abs(n.y - at.y) < 50)) return;
+            named.push(at);
+            const name = document.createElement('span');
+            name.textContent = pin.place;
+            marker.bindTooltip(name, { permanent: true, direction: 'top', offset: [0, -14], className: 'tour-name' });
+        }, i * step));
+    }
+
+    showTourLabel(label, { title, detail }) {
+        const heading = document.createElement('strong');
+        heading.textContent = title;
+        const line = document.createElement('span');
+        line.textContent = detail;
+        label.replaceChildren(heading, line);
+        label.classList.add('shown');
+    }
+
+    // A page can restyle the tour with the --tour-* variables on the map or anything around it
+    addTourStyles() {
+        if (document.getElementById('chatter-map-tour-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'chatter-map-tour-styles';
+        style.textContent = `
+            .touring .leaflet-marker-pane > :not(.tour-pin) { visibility: hidden; }
+            .tour-label { position: absolute; left: var(--tour-left, 24px); bottom: 28px; z-index: 1000; box-sizing: border-box; max-width: 70%; padding: .6em 1.1em .7em; border-left: .3em solid var(--tour-accent, #6ee7a0);
+                border-radius: .5em; background: var(--tour-background, rgba(16, 38, 28, .94)); color: var(--tour-color, #fff); font-family: var(--tour-font, 'Segoe UI', sans-serif); font-size: var(--tour-size, 20px);
+                line-height: 1.3; opacity: 0; transform: translateY(16px); transition: opacity .3s, transform .3s; pointer-events: none; }
+            .tour-label.shown { opacity: 1; transform: none; }
+            .tour-label strong { display: block; font-size: 1.35em; }
+            .tour-trail { stroke: var(--tour-trail, #e2574c); stroke-width: var(--tour-trail-width, 4px); stroke-dasharray: 9 11; stroke-opacity: .85; }
+            .tour-pin > div { animation: tour-pin-pop .5s cubic-bezier(.3, 1.8, .5, 1) both; }
+            .leaflet-tooltip.tour-name { padding: .25em .6em; border: 0; background: var(--tour-name-background, #fff); color: var(--tour-name-color, #222); font: 600 var(--tour-name-size, 15px) var(--tour-font, 'Segoe UI', sans-serif); }
+            .leaflet-tooltip.tour-name::before { border-top-color: var(--tour-name-background, #fff); }
+            @keyframes tour-pin-pop { from { scale: 0; } }`;
+        document.head.appendChild(style);
     }
 
     // Notify C# component of tour status changes
@@ -1111,10 +1130,7 @@ top: 50%;
     dispose() {
         console.log('Disposing map resources');
 
-        if (this.tourTimer) {
-            clearTimeout(this.tourTimer);
-            this.tourTimer = null;
-        }
+        this.tourRun++;
 
         if (this.celebrationTimeout) {
             clearTimeout(this.celebrationTimeout);
@@ -1227,27 +1243,14 @@ export function setMaxZoom(maxZoom) {
     return false;
 }
 
-export function startTour(tourStops) {
-    if (mapInstance) {
-        mapInstance.startTour(tourStops);
-    }
+export function startTour(plan) {
+    // Not returned: the page would otherwise wait for the whole tour
+    mapInstance?.startTour(plan);
 }
 
-export function startTourWithJson(tourStopsJson) {
+export function stopTour(jump) {
     if (mapInstance) {
-        try {
-            const tourStops = JSON.parse(tourStopsJson);
-            console.log('Starting tour with parsed JSON stops:', tourStops);
-            mapInstance.startTour(tourStops);
-        } catch (error) {
-            console.error('Failed to parse tour stops JSON:', error);
-        }
-    }
-}
-
-export function stopTour() {
-    if (mapInstance) {
-        mapInstance.stopTour();
+        mapInstance.stopTour(jump);
     }
 }
 

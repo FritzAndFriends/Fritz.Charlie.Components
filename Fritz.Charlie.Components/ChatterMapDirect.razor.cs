@@ -8,6 +8,9 @@ namespace Fritz.Charlie.Components;
 
 public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
 {
+    // Changes with every build, so a browser such as OBS's never runs an old copy of the script against new code
+    private static readonly string ScriptAddress = $"./_content/Fritz.Charlie.Components/chattermap.js?v={typeof(ChatterMapDirect).Module.ModuleVersionId:N}";
+
     [Parameter] public int Height { get; set; } = 640;
     [Parameter] public string Width { get; set; } = "100%";
     [Parameter] public bool TestMode { get; set; } = false;
@@ -15,6 +18,10 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
     [Parameter] public EventCallback<string> OnError { get; set; }
     [Parameter] public EventCallback<string> OnTestMessage { get; set; }
     [Parameter] public MapZoomLevel InitialZoom { get; set; } = MapZoomLevel.CountryView;
+    /// <summary>Where the map is centered when it opens. The default is the middle of the United States.</summary>
+    [Parameter] public double InitialLatitude { get; set; } = 39.8283;
+    /// <inheritdoc cref="InitialLatitude"/>
+    [Parameter] public double InitialLongitude { get; set; } = -98.5795;
     [Parameter] public int MaxZoom { get; set; } = 6;
     [Parameter] public EventCallback<ViewerLocationEvent> OnLocationPlotted { get; set; }
     [Parameter] public EventCallback<Guid> OnLocationRemoved { get; set; }
@@ -35,16 +42,25 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
     private object? CurrentTourStatus { get; set; }
     private ViewerLocationEvent? CurrentTourLocation { get; set; }
     private DotNetObjectReference<ChatterMapDirect>? dotNetObjectRef;
-    private List<ClusterGroup> tourClusters = new();
+    private TourPlan? tourPlan;
+    private bool tourRunning; // A tour, and not a pin announcement, is what IsTourActive stands for
+    private int tourRequest; // Goes up with each start and stop, so a start that is still waiting for names can tell it was canceled
 
-    // External tour grouping support - allows caller to provide AI-powered grouping
-    [Parameter] public Func<IEnumerable<ViewerLocationEvent>, Task<IEnumerable<ExternalTourGroup>>>? OnTourGroupRequested { get; set; }
-    
-    // Event to listen for external tour restart requests
-    [Parameter] public EventCallback OnTourRestartRequested { get; set; }
-    
-    // External tour groups when using OnTourGroupRequested
-    private List<ExternalTourGroup> externalTourGroups = new();
+    /// <summary>Names the stops of a tour, given the viewers at each one. Without it, or if it fails, a stop is named after one of its viewers' places.</summary>
+    [Parameter] public Func<IReadOnlyList<IReadOnlyList<ViewerLocationEvent>>, Task<IReadOnlyList<string>>>? OnTourNamesRequested { get; set; }
+
+    /// <summary>Raised with true when a tour starts and false when it ends.</summary>
+    [Parameter] public EventCallback<bool> OnTourActiveChanged { get; set; }
+
+    /// <summary>How far the tour may zoom in, whatever the map allows the rest of the time.</summary>
+    [Parameter] public int TourMaxZoom { get; set; } = 7;
+
+    /// <summary>The view of the world that a tour ends on.</summary>
+    [Parameter] public double TourEndLatitude { get; set; } = 15;
+    /// <inheritdoc cref="TourEndLatitude"/>
+    [Parameter] public double TourEndLongitude { get; set; } = -30;
+    /// <inheritdoc cref="TourEndLatitude"/>
+    [Parameter] public MapZoomLevel TourEndZoom { get; set; } = MapZoomLevel.ContinentalView;
 
     // NEW: Aggregation structures
     private readonly Dictionary<(double lat, double lng), AggregateLocation> aggregatedMarkers = new();
@@ -73,9 +89,9 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
                 ViewerLocationService.LocationRemoved += OnLocationRemovedFromService;
 
                 mapModule = await JSRuntime.InvokeAsync<IJSObjectReference>("import",
-                "./_content/Fritz.Charlie.Components/chattermap.js");
+                ScriptAddress);
 
-                await mapModule.InvokeVoidAsync("initializeMap", mapElementId, Height, Width, 39.8283, -98.5795, (int)InitialZoom, MaxZoom);
+                await mapModule.InvokeVoidAsync("initializeMap", mapElementId, Height, Width, InitialLatitude, InitialLongitude, (int)InitialZoom, MaxZoom);
                 mapInitialized = true;
 
                 dotNetObjectRef = DotNetObjectReference.Create(this);
@@ -275,7 +291,7 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
         }
 
         isAnnouncementActive = false;
-				IsTourActive = false;
+				IsTourActive = tourRunning;
 				await InvokeAsync(StateHasChanged);
 				
     }
@@ -340,10 +356,13 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    private async Task StartMapTour()
+    /// <summary>Flies past everyone on the map and ends on a view of the whole world. A tour that is already running starts over.</summary>
+    public async Task StartTourAsync()
     {
         if (!mapInitialized || mapModule == null || TourLocations.Count == 0) return;
+        if (tourRunning) await StopTourAsync();
 
+        var request = ++tourRequest;
         try
         {
             // Clear announcement queue when tour starts
@@ -351,116 +370,32 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
             isAnnouncementActive = false;
             currentAnnouncedLocation = null;
 
-            var locationsList = TourLocations.Values.ToList();
-            if (locationsList.Count > 200)
-            {
-                locationsList = locationsList.Take(200).ToList();
-            }
+            var plan = TourService.PlanTour(TourLocations.Values, InitialLatitude, InitialLongitude);
+            if (plan.Stops.Count == 0) return;
 
-            object[] tourStops;
+            await SetTourRunningAsync(true);
+            await NameStopsAsync(plan);
+            if (request != tourRequest) return;
 
-            // Check if external tour grouping is available (e.g., TourGroupingService with AI region names)
-            if (OnTourGroupRequested != null)
-            {
-                Console.WriteLine($"Using external tour grouping for {locationsList.Count} locations");
-                var externalGroups = await OnTourGroupRequested(locationsList);
-                externalTourGroups = externalGroups.ToList();
-
-                Console.WriteLine($"External grouping returned {externalTourGroups.Count} groups");
-                foreach (var group in externalTourGroups)
-                {
-                    Console.WriteLine($"  Group: {group.RegionName} - {group.LocationCount} locations, zoom {group.OptimalZoomLevel}");
-                }
-
-                if (externalTourGroups.Count > 15)
-                {
-                    externalTourGroups = externalTourGroups.Take(15).ToList();
-                }
-
-                tourStops = externalTourGroups.Select(group => new
-                {
-                    lat = Math.Round(group.CenterLatitude, 6),
-                    lng = Math.Round(group.CenterLongitude, 6),
-                    zoom = Math.Min(group.OptimalZoomLevel, MaxZoom),
-                    description = group.RegionName,
-                    locationCount = group.LocationCount,
-                    locations = group.Locations.Take(10).Select(loc => new
-                    {
-                        description = Truncate(loc.LocationDescription, 50),
-                        lat = Math.Round((double)loc.Latitude, 6),
-                        lng = Math.Round((double)loc.Longitude, 6),
-                        userType = loc.UserType,
-                        service = loc.Service == "YouTube" ? "YouTube" : "Twitch"
-                    }).ToArray()
-                }).ToArray();
-
-                // Clear internal clusters since we're using external groups
-                tourClusters.Clear();
-            }
-            else
-            {
-                // Use the built-in tour service to generate clusters
-                tourClusters = TourService.GenerateClusters(locationsList);
-
-                // Log clustering results
-                Console.WriteLine($"Generated {tourClusters.Count} clusters from {locationsList.Count} locations");
-                foreach (var cluster in tourClusters)
-                {
-                    Console.WriteLine($"  Cluster: {cluster.Count} locations, center ({cluster.CenterLatitude:F2}, {cluster.CenterLongitude:F2}), avg distance: {cluster.AverageDistanceFromCenter:F0}km");
-                }
-
-                // Use the tour service to arrange clusters
-                var arrangedClusters = TourService.ArrangeClustersByDistance(tourClusters);
-
-                if (arrangedClusters.Count > 15)
-                {
-                    arrangedClusters = arrangedClusters.Take(15).ToList();
-                }
-
-                tourStops = arrangedClusters.Select(cluster => new
-                {
-                    lat = Math.Round(cluster.CenterLatitude, 6),
-                    lng = Math.Round(cluster.CenterLongitude, 6),
-                    zoom = TourService.DetermineZoomLevel(cluster, MaxZoom),
-                    description = TourService.GetLocationDescription(cluster),
-                    locationCount = cluster.Locations.Count,
-                    locations = cluster.Locations.Take(10).Select(loc => new
-                    {
-                        description = Truncate(loc.LocationDescription, 50),
-                        lat = Math.Round((double)loc.Latitude, 6),
-                        lng = Math.Round((double)loc.Longitude, 6),
-                        userType = loc.UserType,
-                        service = loc.Service == "YouTube" ? "YouTube" : "Twitch"
-                    }).ToArray()
-                }).ToArray();
-
-                // Clear external groups since we're using internal clustering
-                externalTourGroups.Clear();
-            }
-
-            // Log tour stops with zoom levels
-            Console.WriteLine($"Tour will visit {tourStops.Length} stops");
-
-            await mapModule.InvokeVoidAsync("startTour", (object)tourStops);
-            IsTourActive = true;
-            StateHasChanged();
+            tourPlan = plan;
+            await mapModule.InvokeVoidAsync("startTour", CreateTourScript(plan));
         }
         catch (Exception ex)
         {
             Console.WriteLine($"ERROR starting tour: {ex.Message}");
-            IsTourActive = false;
-            CurrentTourLocation = null;
-            StateHasChanged();
+            if (request == tourRequest) await StopTourAsync();
         }
     }
 
-    private async Task StopMapTour()
+    /// <summary>Ends the tour, if one is running, and returns to the view of the whole world.</summary>
+    /// <param name="jump">Goes there at once instead of flying, for a map that is out of sight.</param>
+    public async Task StopTourAsync(bool jump = false)
     {
         if (!mapInitialized || mapModule == null) return;
 
-        IsTourActive = false;
-        CurrentTourLocation = null;
-        await mapModule.InvokeVoidAsync("stopTour");
+        tourRequest++;
+        await SetTourRunningAsync(false);
+        await mapModule.InvokeVoidAsync("stopTour", jump);
         await ProcessPendingLocations();
 
         // Resume announcement processing if queue has items
@@ -471,6 +406,70 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
 
         StateHasChanged();
     }
+
+    private async Task SetTourRunningAsync(bool running)
+    {
+        IsTourActive = running;
+        if (!running) CurrentTourLocation = null;
+        if (tourRunning != running)
+        {
+            tourRunning = running;
+            await OnTourActiveChanged.InvokeAsync(running);
+        }
+        StateHasChanged();
+    }
+
+    private async Task NameStopsAsync(TourPlan plan)
+    {
+        if (OnTourNamesRequested == null) return;
+        try
+        {
+            var names = await OnTourNamesRequested(plan.Stops.Select(s => s.Locations).ToList());
+            foreach (var (stop, name) in plan.Stops.Zip(names))
+            {
+                if (!string.IsNullOrWhiteSpace(name)) stop.Name = MapTourService.PlaceName(name);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Tour stops keep their own names: {ex.Message}");
+        }
+    }
+
+    private object CreateTourScript(TourPlan plan) => new
+    {
+        maxZoom = TourMaxZoom,
+        end = new { lat = TourEndLatitude, lng = TourEndLongitude, zoom = (int)TourEndZoom },
+        stops = plan.Stops.Select((stop, i) =>
+        {
+            var places = PlaceNames(stop.Locations);
+            var others = places.Where(p => p != stop.Name).ToList();
+            var viewers = stop.Locations.Count == 1 ? "1 viewer" : $"{stop.Locations.Count} viewers";
+            return new
+            {
+                stop.South, stop.West, stop.North, stop.East,
+                fly = stop.FlySeconds,
+                look = stop.LookSeconds,
+                title = stop.Name,
+                detail = others.Count == 0 ? viewers : $"{viewers}: {string.Join(" · ", others.Take(3).Select(p => Truncate(p, 30)))}{(others.Count > 3 ? " and more" : "")}",
+                pins = stop.Locations.GroupBy(l => (l.Latitude, l.Longitude)).Select(g => new
+                {
+                    lat = g.Key.Latitude, lng = g.Key.Longitude, count = g.Count(), userType = g.First().UserType,
+                    service = g.First().Service == "YouTube" ? "YouTube" : "Twitch",
+                    place = Truncate(MapTourService.PlaceName(g.First().LocationDescription), 30)
+                }).ToArray()
+            };
+        }).ToArray(),
+        finale = new
+        {
+            title = $"{(plan.ViewerCount == 1 ? "1 viewer" : $"{plan.ViewerCount} viewers")}, {plan.DistanceKm:N0} km ({plan.DistanceKm * .621371:N0} miles)",
+            detail = plan.RollCall.Count == 0 ? "Thanks for watching from everywhere"
+                : $"Also with us: {string.Join(" · ", PlaceNames(plan.RollCall).Take(8).Select(p => Truncate(p, 30)))}"
+        }
+    };
+
+    private static List<string> PlaceNames(IEnumerable<ViewerLocationEvent> locations) =>
+        locations.Select(l => MapTourService.PlaceName(l.LocationDescription)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     private async Task ProcessPendingLocations()
     {
@@ -485,53 +484,21 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
     {
         try
         {
-            if (isActive && currentIndex > 0)
+            if (isActive)
             {
-                // Check if using external tour groups or internal clusters
-                if (externalTourGroups.Count > 0 && currentIndex <= externalTourGroups.Count)
+                if (tourPlan != null && currentIndex > 0 && currentIndex <= tourPlan.Stops.Count)
                 {
-                    var currentGroup = externalTourGroups[currentIndex - 1];
-                    CurrentTourLocation = new ViewerLocationEvent(
-                        (decimal)Math.Round(currentGroup.CenterLatitude, 6),
-                        (decimal)Math.Round(currentGroup.CenterLongitude, 6),
-                        currentGroup.RegionName)
-                    {
-                        Id = Guid.NewGuid()
-                    };
-                }
-                else if (tourClusters.Count > 0 && currentIndex <= tourClusters.Count)
-                {
-                    var currentCluster = tourClusters[currentIndex - 1];
-                    CurrentTourLocation = new ViewerLocationEvent(
-                        (decimal)Math.Round(currentCluster.CenterLatitude, 6),
-                        (decimal)Math.Round(currentCluster.CenterLongitude, 6),
-                        TourService.GetLocationDescription(currentCluster))
-                    {
-                        Id = Guid.NewGuid()
-                    };
-                }
-                else
-                {
-                    CurrentTourLocation = null;
-                }
-            }
-            else
-            {
-                CurrentTourLocation = null;
-            }
-
-            if (IsTourActive != isActive)
-            {
-                IsTourActive = isActive;
-                if (!IsTourActive)
-                {
-                    await ProcessPendingLocations();
+                    var stop = tourPlan.Stops[currentIndex - 1];
+                    CurrentTourLocation = new ViewerLocationEvent((decimal)stop.CenterLatitude, (decimal)stop.CenterLongitude, stop.Name) { Id = Guid.NewGuid() };
                 }
                 await InvokeAsync(StateHasChanged);
             }
-            else if (IsTourActive)
+            else if (tourRunning)
             {
-                await InvokeAsync(StateHasChanged);
+                // The tour reached its end, or someone took hold of the map
+                tourRequest++;
+                await SetTourRunningAsync(false);
+                await ProcessPendingLocations();
             }
         }
         catch (Exception ex)
@@ -836,7 +803,7 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
         return $"{Truncate(firstDescription, 60)}<br/>Viewers: {count}<br/>Services: {string.Join(", ", serviceSummary)}<br/>Roles: {string.Join(", ", userTypeSummary)}";
     }
 
-    private string Truncate(string? text, int max)
+    private static string Truncate(string? text, int max)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
         return text.Length <= max ? text : text.Substring(0, max - 3) + "...";
@@ -863,8 +830,6 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
 
             TourLocations.Clear();
             PendingLocationQueue.Clear();
-            tourClusters.Clear();
-            externalTourGroups.Clear();
             aggregatedMarkers.Clear();
             locationKeyIndex.Clear();
             userLocationIndex.Clear();
@@ -873,31 +838,6 @@ public partial class ChatterMapDirect : ComponentBase, IAsyncDisposable
         catch (Exception ex)
         {
             Console.WriteLine($"WARNING: Error during component disposal: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// Restarts the tour by stopping any active tour, clearing caches, and starting fresh.
-    /// Can be called externally to force a tour restart with new groupings.
-    /// </summary>
-    public async Task RestartTourAsync()
-    {
-        Console.WriteLine("🔄 RestartTourAsync called - restarting tour with fresh groupings");
-        
-        // Stop current tour if active
-        if (IsTourActive)
-        {
-            await StopMapTour();
-        }
-        
-        // Clear cached tour data
-        tourClusters.Clear();
-        externalTourGroups.Clear();
-        
-        // Start new tour if we have locations
-        if (TourLocations.Count > 0)
-        {
-            await StartMapTour();
         }
     }
 

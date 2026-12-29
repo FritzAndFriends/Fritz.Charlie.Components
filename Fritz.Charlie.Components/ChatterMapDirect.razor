@@ -27,13 +27,13 @@
     <div class="tour-controls">
         @if (!IsTourActive)
         {
-            <button @onclick="StartMapTour" class="btn btn-primary tour-button" disabled="@(TourLocations.Count == 0)">
+            <button @onclick="StartTourAsync" class="btn btn-primary tour-button" disabled="@(TourLocations.Count == 0)">
                 Start Map Tour (@TourLocations.Count locations)
             </button>
         }
         else
         {
-            <button @onclick="StopMapTour" class="btn btn-danger tour-button">
+            <button @onclick="() => StopTourAsync()" class="btn btn-danger tour-button">
                 Stop Tour
             </button>
             <span class="tour-status">🗺️ Tour in progress...</span>
