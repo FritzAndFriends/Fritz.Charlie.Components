@@ -609,6 +609,10 @@ public class LocationTextService(ILogger<LocationTextService> Logger)
 	// Matches patterns like: csharpGritty, LUL, Kappa, monkaS, 4Head, PogChamp, etc.
 	private static readonly Regex EmotePattern = new(@"\b(?:[a-z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*|[A-Z]{2,}[a-z]*|\d+[A-Z][a-zA-Z]*|[a-z]+[A-Z]\d*|[A-Z][a-z]+[A-Z][a-z]*|[a-z]+[0-9]+[A-Z][a-z]*|[A-Z]+\d+)\b", RegexOptions.Compiled);
 
+	// Channel emotes: a lowercase channel prefix, then a capital (csharpGritty, ellifaPalm).
+	// Must not match capitals (FL, NEW YORK) or names like McAllen and DeKalb.
+	private static readonly Regex ChannelEmotePattern = new(@"\b[a-z][a-z0-9]*[A-Z][a-zA-Z0-9]*\b", RegexOptions.Compiled);
+
 	// Enhanced regex to detect emoji and Unicode symbols anywhere in the string  
 	// Uses proper .NET Unicode escape syntax for emoji ranges
 	private static readonly Regex EmojiPattern = new(@"[\p{So}\p{Sk}\p{Sm}\p{Sc}\p{Cn}]|[\uD83C-\uDBFF][\uDC00-\uDFFF]|[\u2600-\u26FF]|[\u2700-\u27BF]|[\uFE0E\uFE0F]", RegexOptions.Compiled);
@@ -687,9 +691,12 @@ public class LocationTextService(ILogger<LocationTextService> Logger)
 	}
 
 	/// <summary>
-	/// Pre-cleans a message by stripping Twitch emotes, emoji, and known emote names
-	/// so that they don't interfere with regex-based location extraction.
+	/// Strips emoji and channel emotes from a whole message, while its mixed case still shows which words are emotes.
 	/// </summary>
+	/// <remarks>
+	/// Only removes what can't be part of a sentence about a place. Known emote names and capitals are left for
+	/// <see cref="RemoveEmotes"/>, because here they would also match "based in", "NEW YORK" and "Miami, FL".
+	/// </remarks>
 	private static string PreCleanEmotes(string message)
 	{
 		if (string.IsNullOrWhiteSpace(message))
@@ -697,14 +704,11 @@ public class LocationTextService(ILogger<LocationTextService> Logger)
 
 		var cleaned = message;
 
-		// Remove Unicode emojis and symbols
-		cleaned = EmojiPattern.Replace(cleaned, " ");
+		// Remove Unicode emojis and symbols, except the degree sign that the weather patterns look for ("32°F in Chicago")
+		cleaned = EmojiPattern.Replace(cleaned, match => match.Value == "°" ? "°" : " ");
 
-		// Remove known Twitch emote names (case-insensitive word match)
-		cleaned = RemoveKnownEmotes(cleaned);
-
-		// Remove camelCase / mixed-case Twitch emote patterns (e.g. csharpGritty, PogChamp)
-		cleaned = EmotePattern.Replace(cleaned, " ");
+		// Remove channel emotes (e.g. csharpGritty)
+		cleaned = ChannelEmotePattern.Replace(cleaned, " ");
 
 		// Collapse whitespace
 		cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();

@@ -146,6 +146,12 @@ public class LocationTests
             { "I'm from Boston Kappa", "boston" },
             { "from Chicago PogChamp", "chicago" },
             { "visiting Miami csharpGritty", "miami" },
+            { "csharpShades I'm from Boston ellifaPalm", "boston" },
+            { "from csharpGritty Seattle", "seattle" },
+            { "I'm from New 😀 York", "new york" },
+            { "I'm from MIAMI, FL csharpShades", "miami, fl" },
+            { "I'm from McAllen, TX", "mcallen, tx" },
+            { "based in DeKalb, IL", "dekalb, il" },
             { "Hello from Denver 4Head", "denver" }, // Simplified - removed conflicting location
             { "I'm from New York EZ Clap", "new york" },
             { "from Portland Sadge", "portland" } // Simplified - removed conflicting location
