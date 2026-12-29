@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json.Serialization;
 
 namespace Fritz.Charlie.Common;
 
@@ -6,6 +7,11 @@ namespace Fritz.Charlie.Common;
 /// Represents a comprehensive viewer location for both real-time display and persistence.
 /// Consolidates functionality from ChatterMapLocation and ViewerLocationEvent.
 /// </summary>
+/// <remarks>
+/// JSON must use this constructor. Otherwise a struct starts out all zeros, the defaults below never run, and
+/// anything missing from older saved data (such as Country) loads as null.
+/// </remarks>
+[method: JsonConstructor]
 public record struct ViewerLocationEvent(decimal Latitude, decimal Longitude, string LocationDescription, string Service = "Unknown", string UserType = "user")
 {
 	/// <summary>

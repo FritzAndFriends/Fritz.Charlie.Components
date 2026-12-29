@@ -25,8 +25,12 @@ public class LocationTextService(ILogger<LocationTextService> Logger)
 		if (string.IsNullOrWhiteSpace(message) || message.Length < 5)
 			return string.Empty;
 
+		// Pre-clean emotes and emoji BEFORE lowercasing so camelCase emotes
+		// like csharpShades and ellifaPalm are detected by their mixed case
+		var cleanedMessage = PreCleanEmotes(message);
+
 		// Convert to lowercase once for all pattern matching
-		var lowerMessage = message.ToLowerInvariant();
+		var lowerMessage = cleanedMessage.ToLowerInvariant();
 
 		// Quick pre-filtering: check if message contains any location indicators
 		if (!ContainsLocationIndicators(lowerMessage))
@@ -678,6 +682,32 @@ public class LocationTextService(ILogger<LocationTextService> Logger)
 			if (invalidSingleWords.Contains(singleWord))
 				return string.Empty;
 		}
+
+		return cleaned;
+	}
+
+	/// <summary>
+	/// Pre-cleans a message by stripping Twitch emotes, emoji, and known emote names
+	/// so that they don't interfere with regex-based location extraction.
+	/// </summary>
+	private static string PreCleanEmotes(string message)
+	{
+		if (string.IsNullOrWhiteSpace(message))
+			return message;
+
+		var cleaned = message;
+
+		// Remove Unicode emojis and symbols
+		cleaned = EmojiPattern.Replace(cleaned, " ");
+
+		// Remove known Twitch emote names (case-insensitive word match)
+		cleaned = RemoveKnownEmotes(cleaned);
+
+		// Remove camelCase / mixed-case Twitch emote patterns (e.g. csharpGritty, PogChamp)
+		cleaned = EmotePattern.Replace(cleaned, " ");
+
+		// Collapse whitespace
+		cleaned = Regex.Replace(cleaned, @"\s+", " ").Trim();
 
 		return cleaned;
 	}
